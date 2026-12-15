@@ -9,6 +9,10 @@
  * - Umgangene Typprüfung: `any` (per AST gezählt), @ts-ignore, @ts-expect-error, @ts-nocheck, eslint-disable.
  * - Duplikate mit jscpd.
  *
+ * JavaScript-Dateien (.js, .jsx, .mjs, .cjs) im App-Scope werden von ESLint (ohne typbasierte Regeln),
+ * der Komplexitätsmessung, der Zählung der Umgehungen und jscpd erfasst, aber nicht von tsc geprüft.
+ * Fehler und Typ-Umgehungen von tsc werden deshalb je KLOC TypeScript-Code normiert.
+ *
  * Alle Zählwerte werden zusätzlich je 1.000 Codezeilen (KLOC) normiert, damit unterschiedlich
  * große Codebasen vergleichbar sind.
  */
@@ -23,6 +27,10 @@ import { TOOL_DIR } from "../version.js";
 import { type Collector, ok, skipped } from "./types.js";
 
 const require = createRequire(import.meta.url);
+
+/** Dateiendungen im App-Scope, die statisch analysiert werden. */
+const TS_FILE = /\.(ts|tsx|mts|cts)$/;
+const JS_FILE = /\.(js|jsx|mjs|cjs)$/;
 
 interface EslintMessage {
   ruleId: string | null;
@@ -77,18 +85,28 @@ export const staticCollector: Collector<StaticMetrics> = {
   async collect(ctx) {
     const { repoDir, scope, rawDir, toolDir, config } = ctx;
     if (scope.app.length === 0) return skipped("Keine Dateien im App-Scope gefunden (scope.app prüfen)");
-    const tsFiles = scope.app.filter((f) => /\.(ts|tsx|mts|cts)$/.test(f));
+    const tsFiles = scope.app.filter((f) => TS_FILE.test(f));
+    const jsFiles = scope.app.filter((f) => JS_FILE.test(f));
+    const lintFiles = [...tsFiles, ...jsFiles];
     const warnings: string[] = [];
-    if (tsFiles.length < scope.app.length) {
-      warnings.push(`${scope.app.length - tsFiles.length} Nicht-TypeScript-Dateien im App-Scope werden von ESLint/tsc nicht geprüft`);
+    if (jsFiles.length > 0) {
+      warnings.push(
+        `${jsFiles.length} JavaScript-Dateien im App-Scope: ESLint ohne typbasierte Regeln, keine Typprüfung mit tsc ` +
+          `(ESLint-Befunde je KLOC nur eingeschränkt mit TypeScript-Code vergleichbar)`,
+      );
+    }
+    if (lintFiles.length < scope.app.length) {
+      warnings.push(`${scope.app.length - lintFiles.length} Dateien im App-Scope sind weder TypeScript noch JavaScript und werden nur gezählt`);
     }
     const sloc = slocOfFiles(repoDir, scope.app);
+    const slocTs = slocOfFiles(repoDir, tsFiles);
 
     // ---------- ESLint ----------
     const eslintBin = join(pkgDir("eslint"), "bin", "eslint.js");
     const eslintConfig = join(toolDir, "configs", "eslint.neutral.config.mjs");
-    const fileListArgs = tsFiles; // explizite Dateiliste statt Globs: exakt der vereinbarte Scope
-    const eslintRes = await run(
+    const fileListArgs = lintFiles; // explizite Dateiliste statt Globs: exakt der vereinbarte Scope
+    // Ohne Dateiliste würde ESLint das ganze Repo prüfen
+    const eslintRes = lintFiles.length === 0 ? null : await run(
       process.execPath,
       [eslintBin, "-c", eslintConfig, "--no-inline-config", "--no-warn-ignored", "-f", "json", ...fileListArgs],
       {
@@ -98,11 +116,13 @@ export const staticCollector: Collector<StaticMetrics> = {
         logFile: join(rawDir, "static-eslint.log"),
       },
     );
-    let eslintResults: EslintFileResult[];
-    try {
-      eslintResults = JSON.parse(eslintRes.stdout) as EslintFileResult[];
-    } catch {
-      throw new Error(`ESLint lieferte kein JSON (Exit ${eslintRes.exitCode}). Details: raw/static-eslint.log`);
+    let eslintResults: EslintFileResult[] = [];
+    if (eslintRes) {
+      try {
+        eslintResults = JSON.parse(eslintRes.stdout) as EslintFileResult[];
+      } catch {
+        throw new Error(`ESLint lieferte kein JSON (Exit ${eslintRes.exitCode}). Details: raw/static-eslint.log`);
+      }
     }
     writeFileSync(join(rawDir, "eslint.json"), JSON.stringify(eslintResults, null, 1));
 
@@ -135,19 +155,24 @@ export const staticCollector: Collector<StaticMetrics> = {
     // ---------- TypeScript strict ----------
     // Next.js ab 15.5 erzeugt globale Typen (z. B. LayoutProps, PageProps) unter .next/types.
     // In einer frischen Arbeitskopie fehlen sie und würden falsche Typfehler erzeugen.
-    const nextBin = join(repoDir, "node_modules", ".bin", "next");
-    if (existsSync(nextBin)) {
-      const gen = await run(nextBin, ["typegen"], { cwd: repoDir, timeoutMs: 5 * 60_000, logFile: join(rawDir, "static-next-typegen.log") });
-      if (gen.exitCode !== 0) warnings.push("`next typegen` fehlgeschlagen: Typfehler zu Next-Routen-Typen können fälschlich gezählt werden");
+    let tsc: Awaited<ReturnType<typeof typecheckStrict>> = { errors: 0, topCodes: [], warnings: [] };
+    if (tsFiles.length > 0) {
+      const nextBin = join(repoDir, "node_modules", ".bin", "next");
+      if (existsSync(nextBin)) {
+        const gen = await run(nextBin, ["typegen"], { cwd: repoDir, timeoutMs: 5 * 60_000, logFile: join(rawDir, "static-next-typegen.log") });
+        if (gen.exitCode !== 0) warnings.push("`next typegen` fehlgeschlagen: Typfehler zu Next-Routen-Typen können fälschlich gezählt werden");
+      }
+      tsc = await typecheckStrict(repoDir, tsFiles, join(rawDir, "static-tsc.log"));
+      warnings.push(...tsc.warnings);
+    } else {
+      warnings.push("Keine TypeScript-Dateien im App-Scope: tsc --strict nicht anwendbar");
     }
-    const tsc = await typecheckStrict(repoDir, tsFiles, join(rawDir, "static-tsc.log"));
-    warnings.push(...tsc.warnings);
 
     // ---------- Typ-Umgehungen ----------
-    const suppressions = countSuppressions(repoDir, tsFiles);
+    const suppressions = countSuppressions(repoDir, lintFiles);
 
     // ---------- Duplikate ----------
-    const duplication = await detectDuplicates(ctx, tsFiles);
+    const duplication = await detectDuplicates(ctx, lintFiles);
     warnings.push(...duplication.warnings);
 
     const tools: Record<string, string> = {
@@ -184,7 +209,8 @@ export const staticCollector: Collector<StaticMetrics> = {
         },
         typescript: {
           strictErrors: tsc.errors,
-          strictErrorsPerKloc: perKloc(tsc.errors, sloc),
+          // je KLOC TypeScript-Code: JavaScript wird von tsc nicht geprüft
+          strictErrorsPerKloc: tsFiles.length > 0 ? perKloc(tsc.errors, slocTs) : null,
           topCodes: tsc.topCodes,
         },
         suppressions: { ...suppressions, perKloc: perKloc(suppressions.total, sloc) },
@@ -298,7 +324,7 @@ export function countSuppressions(repoDir: string, files: string[]) {
   let eslintDisable = 0;
   for (const f of files) {
     const text = readFileSync(join(repoDir, f), "utf8");
-    const sf = ts.createSourceFile(f, text, ts.ScriptTarget.Latest, false, f.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(f, text, ts.ScriptTarget.Latest, false, scriptKind(f));
     const visit = (node: ts.Node) => {
       if (node.kind === ts.SyntaxKind.AnyKeyword) any++;
       ts.forEachChild(node, visit);
@@ -314,6 +340,13 @@ export function countSuppressions(repoDir: string, files: string[]) {
     }
   }
   return { any, tsIgnore, tsExpectError, tsNocheck, eslintDisable, total: any + tsIgnore + tsExpectError + tsNocheck + eslintDisable };
+}
+
+/** ScriptKind nach Dateiendung (in JavaScript ist `any` ein normaler Bezeichner und wird nicht gezählt). */
+function scriptKind(f: string): ts.ScriptKind {
+  if (/\.jsx$/.test(f)) return ts.ScriptKind.JSX;
+  if (JS_FILE.test(f)) return ts.ScriptKind.JS;
+  return f.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
 }
 
 /** Liefert alle Kommentare einer Datei (über den Scanner, damit Strings nicht fälschlich zählen). */
@@ -349,7 +382,7 @@ async function detectDuplicates(
   }
   const res = await run(
     process.execPath,
-    [bin, "-k", String(minTokens), "-f", "typescript,tsx", "--reporters", "json", "--output", outDir, "--no-colors", "--no-gitignore", inputDir],
+    [bin, "-k", String(minTokens), "-f", "typescript,tsx,javascript,jsx", "--reporters", "json", "--output", outDir, "--no-colors", "--no-gitignore", inputDir],
     { cwd: ctx.repoDir, timeoutMs: 10 * 60_000, logFile: join(ctx.rawDir, "static-jscpd.log") },
   );
   const reportFile = join(outDir, "jscpd-report.json");
