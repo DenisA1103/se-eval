@@ -59,7 +59,10 @@ export const mutationCollector: Collector<MutationMetrics> = {
     const strykerConfig = {
       $schema: "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
       testRunner: "vitest",
-      vitest: { configFile: WRAPPER_CONFIG },
+      // related: false – Vitest erkennt verwandte Tests nur über ES-Importe. Bei CommonJS (`require`) fand der
+      // vitest-runner sonst keine Tests ("No tests were executed"). Welche Tests einen Mutanten prüfen, bestimmt
+      // weiterhin die perTest-Coverage.
+      vitest: { configFile: WRAPPER_CONFIG, related: false },
       plugins: ["@stryker-mutator/vitest-runner"],
       // Globs aus der Konfiguration statt der Dateiliste: StrykerJS deutet Pfade als Glob-Muster, Dateinamen
       // mit eckigen Klammern (Next.js-Routen) würden sonst nicht gefunden. Tests und Ausschlüsse per "!".

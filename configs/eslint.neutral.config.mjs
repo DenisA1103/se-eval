@@ -25,4 +25,18 @@ export default tseslint.config(
       "sonarjs/cognitive-complexity": ["warn", 0],
     },
   },
+  {
+    // JavaScript: dieselben typescript-eslint-Regeln ohne Typinformationen (es gibt keine Typen), dazu die
+    // Komplexitätsmessung. CommonJS-`require` ist in JavaScript-Projekten das reguläre Modulsystem und kein Befund.
+    files: ["**/*.{js,jsx,mjs,cjs}"],
+    extends: [...tseslint.configs.recommended],
+    languageOptions: {
+      parserOptions: { ecmaFeatures: { jsx: true } },
+    },
+    plugins: { sonarjs },
+    rules: {
+      "sonarjs/cognitive-complexity": ["warn", 0],
+      "@typescript-eslint/no-require-imports": "off",
+    },
+  },
 );
